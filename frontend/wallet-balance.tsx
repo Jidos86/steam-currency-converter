@@ -1,11 +1,11 @@
-import { callable, findModuleExport } from '@steambrew/client';
-import { useEffect, useState, type ReactNode } from 'react';
+import { callable, findModule, findModuleExport } from '@steambrew/client';
 import { getRate, safeParseJSON } from '../shared/exchange-rates';
 import { tokenToNumber } from '../shared/price-number';
 import { findCurrencyById } from '../shared/steam-currencies';
 
 interface SteamClientState {
 	cm: { GetServiceTransport(): unknown };
+	GetCurrentUser(): { strAccountBalance?: string; strSteamID?: string };
 }
 
 interface WalletService {
@@ -15,15 +15,7 @@ interface WalletService {
 	}>;
 }
 
-interface WalletProps {
-	original: ReactNode;
-	balance?: string;
-	steamId?: string;
-	client: SteamClientState;
-}
-
 const getSettings = callable<[], string>('get_settings');
-const pendingConversions = new Map<string, Promise<string | null>>();
 
 async function convertBalance(client: SteamClientState, balance: string): Promise<string | null> {
 	const service = findModuleExport(
@@ -52,31 +44,117 @@ async function convertBalance(client: SteamClientState, balance: string): Promis
 	return Number.isFinite(converted) ? format.format(converted) : null;
 }
 
-export function WalletBalance({ original, balance, steamId, client }: WalletProps) {
-	const key = steamId && balance ? JSON.stringify([steamId, balance]) : '';
-	const [hint, setHint] = useState<{ key: string; text: string } | null>(null);
+interface Popup { window?: Window }
 
-	useEffect(() => {
-		setHint(null);
-		if (!key || !balance) return;
-		let cancelled = false;
-		let conversion = pendingConversions.get(key);
-		if (!conversion) {
-			conversion = convertBalance(client, balance)
-				.catch((error: unknown) => {
+interface PopupManager {
+	GetPopups(): Iterable<Popup>;
+	AddPopupCreatedCallback(callback: (popup: Popup) => void): void;
+	AddPopupDestroyedCallback(callback: (popup: Popup) => void): void;
+}
+
+const hintClass = 'scc-wallet-hint';
+
+export function startWalletDisplay() {
+	let selector: string | undefined;
+	let resolution: { key: string; value: Promise<string | null>; expires: number } | undefined;
+
+	const refresh = async (doc: Document) => {
+		const client = window.App as (typeof window.App & SteamClientState) | undefined;
+		const user = client?.GetCurrentUser?.();
+		if (!client?.cm || !user?.strSteamID || !user.strAccountBalance) return;
+		const balance = user.strAccountBalance.trim();
+		if (!balance) return;
+
+		if (!selector) {
+			const menu = findModule((m) => typeof m?.WalletBalance === 'string' && typeof m?.AccountMenuPopup === 'string');
+			const settings = findModule((m) => typeof m?.FatButtonRow === 'string' && typeof m?.Highlight === 'string');
+			if (!menu || !settings) return;
+			selector = `.${CSS.escape(menu.WalletBalance)}, .${CSS.escape(settings.FatButtonRow)} .${CSS.escape(settings.Highlight)}`;
+		}
+		const targets = Array.from(doc.querySelectorAll(selector)).filter((node) => {
+			const hint = node.querySelector(`.${hintClass}`);
+			if (node.textContent?.includes(balance)) return true;
+			hint?.remove();
+			return false;
+		});
+		if (!targets.length) return;
+
+		const key = JSON.stringify([user.strSteamID, balance]);
+		if (resolution?.key !== key || resolution.expires <= Date.now()) {
+			resolution = {
+				key,
+				expires: Date.now() + 60_000,
+				value: convertBalance(client, balance).catch((error: unknown) => {
 					console.debug('[Steam Currency Converter] wallet conversion failed', error);
 					return null;
-				})
-				.finally(() => pendingConversions.delete(key));
-			pendingConversions.set(key, conversion);
+				}),
+			};
 		}
-		void conversion.then((text) => {
-			if (!cancelled && text !== null) setHint({ key, text });
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [key, balance, client]);
+		const request = resolution;
+		const text = await request.value;
+		const current = client.GetCurrentUser();
+		if (request !== resolution || current.strSteamID !== user.strSteamID || current.strAccountBalance?.trim() !== balance) return;
+		for (const node of targets) {
+			const previous = node.querySelector(`.${hintClass}`);
+			if (!node.isConnected || !node.textContent?.includes(balance)) continue;
+			if (previous?.textContent === ` (≈ ${text})`) continue;
+			previous?.remove();
+			if (!text) continue;
+			const hint = node.ownerDocument.createElement('span');
+			hint.className = hintClass;
+			hint.style.whiteSpace = 'nowrap';
+			hint.textContent = ` (≈ ${text})`;
+			node.append(hint);
+		}
+	};
 
-	return <>{original}{hint?.key === key && <span style={{ whiteSpace: 'nowrap' }}>{' (≈ '}{hint.text}{')'}</span>}</>;
+	const observers = new Map<Popup, MutationObserver>();
+	const watch = (popup: Popup) => {
+		const target = popup.window;
+		if (!target || target.closed || observers.has(popup)) return;
+		const doc = target.document;
+		let queued = false;
+		const schedule = () => {
+			if (queued) return;
+			queued = true;
+			window.setTimeout(() => {
+				queued = false;
+				if (target.closed || !observers.has(popup)) return;
+				void refresh(doc).catch((error: unknown) => {
+					console.debug('[Steam Currency Converter] wallet display update failed', error);
+				});
+			}, 50);
+		};
+		const observer = new MutationObserver((changes) => {
+			if (!selector) return schedule();
+			const match = selector;
+			for (const change of changes) {
+				const element = change.target.nodeType === 1 ? change.target as Element : change.target.parentElement;
+				if (element?.closest(match)) return schedule();
+				for (const node of change.addedNodes) {
+					if (node.nodeType !== 1) continue;
+					const added = node as Element;
+					if (added.matches(match) || added.querySelector(match)) return schedule();
+				}
+			}
+		});
+		observers.set(popup, observer);
+		observer.observe(doc, { subtree: true, childList: true, characterData: true });
+		schedule();
+	};
+
+	const connect = (attempt = 0) => {
+		const manager = (window as Window & { g_PopupManager?: PopupManager }).g_PopupManager;
+		if (!manager) {
+			if (attempt < 20) window.setTimeout(() => connect(attempt + 1), 250);
+			return;
+		}
+		manager.AddPopupCreatedCallback(watch);
+		manager.AddPopupDestroyedCallback((popup) => {
+			observers.get(popup)?.disconnect();
+			observers.delete(popup);
+		});
+		for (const popup of manager.GetPopups()) watch(popup);
+	};
+	connect();
 }

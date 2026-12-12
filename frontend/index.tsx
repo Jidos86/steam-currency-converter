@@ -4,12 +4,9 @@
  * Settings live in the Lua backend (millennium.config). The panel and webkit
  * module both read them via the `get_settings` callable.
  */
-import { Dropdown, Field, IconsModule, callable, definePlugin } from '@steambrew/client';
+import { Dropdown, Field, IconsModule, callable, definePlugin, sleep } from '@steambrew/client';
 import { useEffect, useState } from 'react';
-import { WalletBalance } from './wallet-balance';
-
-/** @ffi */
-export const walletHooks = { WalletBalance };
+import { startWalletDisplay } from './wallet-balance';
 
 const DEFAULT_TARGET = 'RUB';
 
@@ -90,7 +87,7 @@ const SettingsContent = () => {
 					}
 					return;
 				} catch {
-					await new Promise((r) => setTimeout(r, 500));
+					await sleep(500);
 				}
 			}
 			if (!cancelled) {
@@ -132,7 +129,7 @@ const SettingsContent = () => {
 	};
 
 	return (
-		<div style={{ padding: '16px' }}>
+		<>
 			<Field
 				label="Target currency"
 				description="Currency to show an approximate price in, next to the original Steam price. Takes effect after Steam is restarted."
@@ -140,10 +137,7 @@ const SettingsContent = () => {
 				childrenLayout="below"
 			>
 				{selected !== null && (
-					// Steam's Dropdown keeps its own selection state and ignores
-					// `selectedOption` after mount — remount via `key` on change.
 					<Dropdown
-						key={selected}
 						rgOptions={OPTIONS}
 						selectedOption={selected}
 						onChange={(option) => handleChange(String(option.data))}
@@ -158,7 +152,6 @@ const SettingsContent = () => {
 			>
 				{source !== null && (
 					<Dropdown
-						key={source}
 						rgOptions={SOURCE_OPTIONS}
 						selectedOption={source}
 						disabled={savingSource}
@@ -167,13 +160,15 @@ const SettingsContent = () => {
 				)}
 				{sourceSaveFailed && <div role="alert">Could not save the exchange rate source.</div>}
 			</Field>
-		</div>
+		</>
 	);
 };
 
-export default definePlugin(() => ({
-	// `title` is required by the ttc runtime to register the settings panel.
-	title: 'Steam Currency Converter',
-	icon: <IconsModule.Settings />,
-	content: <SettingsContent />,
-}));
+export default definePlugin(() => {
+	startWalletDisplay();
+	return {
+		title: 'Steam Currency Converter',
+		icon: <IconsModule.Settings />,
+		content: <SettingsContent />,
+	};
+});

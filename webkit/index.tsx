@@ -487,8 +487,14 @@ function runInjection(root: Document | HTMLElement = document): void {
 	const prices = Array.from(root.querySelectorAll<HTMLElement>(SELECTORS));
 	// When selectors match both a price element and one of its ancestors,
 	// keep only the innermost so the hint is appended once.
-	const innermost = prices.filter((el) => !prices.some((other) => other !== el && el.contains(other)));
-	for (const priceNode of innermost) {
+	const containers = new Set<Element>();
+	for (const price of prices) {
+		for (let parent = price.parentElement; parent && !containers.has(parent); parent = parent.parentElement) {
+			containers.add(parent);
+		}
+	}
+	for (const priceNode of prices) {
+		if (containers.has(priceNode)) continue;
 		try {
 			injectPrice(priceNode);
 		} catch (error) {

@@ -179,7 +179,7 @@
         # Prefer the prebuilt release zip.
         try {
             $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'scc-installer' }
-            $asset = $rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
+            $asset = $rel.assets | Where-Object { $_.name -eq "$folder.zip" } | Select-Object -First 1
             if ($asset) {
                 $tag = $rel.tag_name
                 Write-Host (L "Downloading release $tag ..." "Скачиваю релиз $tag ...")
