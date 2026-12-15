@@ -16,11 +16,17 @@ interface WalletService {
 }
 
 const getSettings = callable<[], string>('get_settings');
+const service = findModuleExport(
+	(value) => typeof value?.GetClientWalletDetails === 'function',
+) as WalletService | undefined;
+const menu = findModule((m) => typeof m?.WalletBalance === 'string' && typeof m?.AccountMenuPopup === 'string');
+const settingsPanel = findModule((m) => typeof m?.FatButtonRow === 'string' && typeof m?.Highlight === 'string');
+const selector = [
+	menu && `.${CSS.escape(menu.WalletBalance)}`,
+	settingsPanel && `.${CSS.escape(settingsPanel.FatButtonRow)} .${CSS.escape(settingsPanel.Highlight)}`,
+].filter(Boolean).join(', ');
 
 async function convertBalance(client: SteamClientState, balance: string): Promise<string | null> {
-	const service = findModuleExport(
-		(value) => typeof value?.GetClientWalletDetails === 'function',
-	) as WalletService | undefined;
 	if (!service) return null;
 
 	const [settingsJson, wallet] = await Promise.all([
@@ -53,9 +59,10 @@ interface PopupManager {
 }
 
 const hintClass = 'scc-wallet-hint';
+export const walletSettingsChanged = new EventTarget();
 
 export function startWalletDisplay() {
-	let selector: string | undefined;
+	if (!selector) return;
 	let resolution: { key: string; value: Promise<string | null>; expires: number } | undefined;
 
 	const refresh = async (doc: Document) => {
@@ -65,12 +72,6 @@ export function startWalletDisplay() {
 		const balance = user.strAccountBalance.trim();
 		if (!balance) return;
 
-		if (!selector) {
-			const menu = findModule((m) => typeof m?.WalletBalance === 'string' && typeof m?.AccountMenuPopup === 'string');
-			const settings = findModule((m) => typeof m?.FatButtonRow === 'string' && typeof m?.Highlight === 'string');
-			if (!menu || !settings) return;
-			selector = `.${CSS.escape(menu.WalletBalance)}, .${CSS.escape(settings.FatButtonRow)} .${CSS.escape(settings.Highlight)}`;
-		}
 		const targets = Array.from(doc.querySelectorAll(selector)).filter((node) => {
 			const hint = node.querySelector(`.${hintClass}`);
 			if (node.textContent?.includes(balance)) return true;
@@ -108,7 +109,11 @@ export function startWalletDisplay() {
 		}
 	};
 
-	const observers = new Map<Popup, MutationObserver>();
+	const observers = new Map<Popup, { observer: MutationObserver; schedule: () => void }>();
+	walletSettingsChanged.addEventListener('change', () => {
+		resolution = undefined;
+		for (const { schedule } of observers.values()) schedule();
+	});
 	const watch = (popup: Popup) => {
 		const target = popup.window;
 		if (!target || target.closed || observers.has(popup)) return;
@@ -126,7 +131,6 @@ export function startWalletDisplay() {
 			}, 50);
 		};
 		const observer = new MutationObserver((changes) => {
-			if (!selector) return schedule();
 			const match = selector;
 			for (const change of changes) {
 				const element = change.target.nodeType === 1 ? change.target as Element : change.target.parentElement;
@@ -138,7 +142,7 @@ export function startWalletDisplay() {
 				}
 			}
 		});
-		observers.set(popup, observer);
+		observers.set(popup, { observer, schedule });
 		observer.observe(doc, { subtree: true, childList: true, characterData: true });
 		schedule();
 	};
@@ -151,7 +155,7 @@ export function startWalletDisplay() {
 		}
 		manager.AddPopupCreatedCallback(watch);
 		manager.AddPopupDestroyedCallback((popup) => {
-			observers.get(popup)?.disconnect();
+			observers.get(popup)?.observer.disconnect();
 			observers.delete(popup);
 		});
 		for (const popup of manager.GetPopups()) watch(popup);

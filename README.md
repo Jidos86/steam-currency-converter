@@ -27,7 +27,7 @@ Fork of [KuroKim/steam-currency-to-rub](https://github.com/KuroKim/steam-currenc
 - choose a preferred exchange rate source in the plugin settings: currency-api (three mirrors, default) or [Freedom Bank](https://bankffin.kz/api/exchange-rates/getRates). If the preferred source has no rate for the currency pair or is unavailable, the plugin tries the other source. Rates are cached for 6 hours, with the last cached rate available offline;
 - DOM-only rendering (`createElement` / `textContent`) — no `innerHTML`, no `eval`, no remote code.
 
-Currency and rate source changes take effect after Steam is restarted.
+Currency and rate source changes take effect without restarting Steam. Visible store and community pages pick them up on their next settings check.
 
 ---
 

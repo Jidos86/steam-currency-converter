@@ -6,7 +6,7 @@
  */
 import { Dropdown, Field, IconsModule, callable, definePlugin, sleep } from '@steambrew/client';
 import { useEffect, useState } from 'react';
-import { startWalletDisplay } from './wallet-balance';
+import { startWalletDisplay, walletSettingsChanged } from './wallet-balance';
 
 const DEFAULT_TARGET = 'RUB';
 
@@ -100,14 +100,23 @@ const SettingsContent = () => {
 		};
 	}, []);
 
-	const handleChange = (code: string) => {
-		if (!KNOWN_CODES.has(code)) return;
-		const previous = selected;
-		setSelected(code); // optimistic — local state drives the UI
-		void setTargetCurrency({ currency: code }).catch((e: unknown) => {
-			console.error('[Steam Currency Converter] failed to save target currency', e);
-			setSelected(previous); // roll back on failure
-		});
+	const [savingTarget, setSavingTarget] = useState(false);
+	const [targetSaveFailed, setTargetSaveFailed] = useState(false);
+	const handleChange = async (code: string) => {
+		if (savingTarget || code === selected || !KNOWN_CODES.has(code)) return;
+		setSavingTarget(true);
+		setTargetSaveFailed(false);
+		try {
+			const saved = JSON.parse(await setTargetCurrency({ currency: code }));
+			if (saved?.target_currency !== code) throw new Error('Target currency was not saved');
+			setSelected(code);
+			walletSettingsChanged.dispatchEvent(new Event('change'));
+		} catch (error) {
+			console.error('[Steam Currency Converter] failed to save target currency', error);
+			setTargetSaveFailed(true);
+		} finally {
+			setSavingTarget(false);
+		}
 	};
 
 	const handleSourceChange = async (value: string) => {
@@ -119,6 +128,7 @@ const SettingsContent = () => {
 		try {
 			const saved = JSON.parse(await setRateSource({ source: value }));
 			if (saved?.rate_source !== value) throw new Error('Rate source was not saved');
+			walletSettingsChanged.dispatchEvent(new Event('change'));
 		} catch (error) {
 			console.error('[Steam Currency Converter] failed to save rate source', error);
 			setSource(previous);
@@ -132,7 +142,7 @@ const SettingsContent = () => {
 		<>
 			<Field
 				label="Target currency"
-				description="Currency to show an approximate price in, next to the original Steam price. Takes effect after Steam is restarted."
+				description="Currency to show an approximate price in, next to the original Steam price."
 				icon={<IconsModule.Settings />}
 				childrenLayout="below"
 			>
@@ -140,13 +150,15 @@ const SettingsContent = () => {
 					<Dropdown
 						rgOptions={OPTIONS}
 						selectedOption={selected}
-						onChange={(option) => handleChange(String(option.data))}
+						disabled={savingTarget}
+						onChange={(option) => void handleChange(String(option.data))}
 					/>
 				)}
+				{targetSaveFailed && <div role="alert">Could not save the target currency.</div>}
 			</Field>
 			<Field
 				label="Preferred exchange rate source"
-				description="Uses the other source when the preferred source is unavailable or has no rate for the currency pair. Takes effect after Steam is restarted."
+				description="Uses the other source when the preferred source is unavailable or has no rate for the currency pair."
 				childrenLayout="below"
 				bottomSeparator="none"
 			>

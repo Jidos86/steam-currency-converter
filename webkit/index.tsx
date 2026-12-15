@@ -355,7 +355,7 @@ function injectPrice(element: HTMLElement, forceInline = false): void {
 
 	// Never rewrite the element's content — just append the hint, so Steam's
 	// own markup (discount badge, strikethrough, layout) stays intact.
-	element.append(' ', makeSpan('scc-hint', parenthesize ? `(${convertedText})` : convertedText));
+	element.append(makeSpan('scc-hint', parenthesize ? `(${convertedText})` : convertedText));
 	element.setAttribute('data-scc-done', '1');
 }
 
@@ -552,118 +552,88 @@ function startObserver(): void {
 	setTimeout(scheduleInjection, 2500);
 }
 
-function delay(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 const TARGET_CACHE_KEY = 'scc_target_currency';
 const RATE_SOURCE_CACHE_KEY = 'scc_rate_source';
 
-function readCachedTarget(): string | null {
+function readCachedSettings(): void {
 	try {
+		const target = localStorage.getItem(TARGET_CACHE_KEY);
+		if (target && /^[A-Z]{3}$/.test(target)) targetCurrency = target;
 		preferFreedomBank = localStorage.getItem(RATE_SOURCE_CACHE_KEY) === 'freedom_bank';
-		const v = localStorage.getItem(TARGET_CACHE_KEY);
-		return v && /^[A-Z]{3}$/.test(v) ? v : null;
 	} catch {
-		return null;
+		/* localStorage may be unavailable */
 	}
 }
 
-/** Ask the backend for settings, retrying past the startup race. */
-async function fetchTargetFromBackend(): Promise<string | null> {
-	for (let attempt = 0; attempt < 8; attempt++) {
-		try {
-			const parsed = safeParseJSON<{ target_currency?: string; rate_source?: string }>(await getSettings());
-			const t = parsed?.target_currency;
-			const code = typeof t === 'string' && /^[A-Za-z]{3}$/.test(t) ? t.toUpperCase() : 'RUB';
-			preferFreedomBank = parsed?.rate_source === 'freedom_bank';
-			try {
-				localStorage.setItem(TARGET_CACHE_KEY, code);
-				localStorage.setItem(RATE_SOURCE_CACHE_KEY, preferFreedomBank ? 'freedom_bank' : 'currency_api');
-			} catch {
-				/* ignore */
-			}
-			return code;
-		} catch {
-			await delay(600);
-		}
-	}
-	return null;
+function clearPriceHints(): void {
+	document.querySelectorAll('.scc-hint').forEach((hint) => hint.remove());
+	document.querySelectorAll('[data-scc-done]').forEach((element) => element.removeAttribute('data-scc-done'));
 }
 
-async function resolveTargetCurrency(): Promise<string> {
-	// Always ask the backend first (retries past the startup race). Only if it
-	// never answers do we fall back to the last known value, then to RUB.
-	const fresh = await fetchTargetFromBackend();
-	if (fresh) return fresh;
-	const cached = readCachedTarget();
-	if (cached) {
-		log('backend unavailable, using last known target', cached);
-		return cached;
-	}
-	log('settings unavailable, defaulting to RUB');
-	return 'RUB';
-}
-
-let setupDone = false;
-
-/** Detect the source currency and resolve the rate. Returns false while the
- *  page hasn't exposed g_rgWalletInfo / the priceCurrency meta yet. */
-async function ensureSetup(): Promise<boolean> {
-	if (setupDone) return true;
-
-	const detected = detectCurrentCurrency();
-	if (!detected) return false;
-
-	sourceCurrency = detected.abbr;
-	sourceCurrencySign = detected.sign;
-
-	if (sourceCurrency === targetCurrency) {
-		log('source == target, nothing to do');
-		setupDone = true;
-		return true;
-	}
-
-	try {
-		// The cached table is based on the target currency. Convert in the opposite direction.
-		rate = 1 / await getRate(targetCurrency, sourceCurrency, preferFreedomBank);
-		setupDone = true;
-		log('source:', sourceCurrency, 'target:', targetCurrency, 'rate 1', sourceCurrency, '=', rate, targetCurrency);
-		return true;
-	} catch (error) {
-		log('rate fetch failed', error);
-		return false;
-	}
-}
-
-async function run(): Promise<void> {
-	const host = String(location.hostname || '').toLowerCase();
+function run(): void {
+	const host = location.hostname.toLowerCase();
 	if (host !== 'store.steampowered.com' && host !== 'steamcommunity.com') return;
 
 	addStyles();
-	targetCurrency = await resolveTargetCurrency();
+	readCachedSettings();
+	startObserver();
 
-	// The store home / feeds expose the wallet currency asynchronously — retry
-	// while the page finishes loading rather than giving up after one try.
-	for (let attempt = 0; attempt < 30 && !setupDone; attempt++) {
-		if (await ensureSetup()) break;
-		await delay(500);
-	}
-
-	startObserver(); // harmless before setup — runInjection no-ops until the rate is ready
-
-	if (setupDone) {
-		runInjection(document);
-	} else {
-		log('currency not detected yet, will keep trying');
-		const iv = window.setInterval(async () => {
-			if (await ensureSetup()) {
-				window.clearInterval(iv);
-				runInjection(document);
+	let updating = false;
+	let timer = 0;
+	let stopped = false;
+	const refresh = async () => {
+		if (updating || stopped || document.hidden) return;
+		updating = true;
+		try {
+			const previousTarget = targetCurrency;
+			const previousProvider = preferFreedomBank;
+			try {
+				const settings = safeParseJSON<{ target_currency?: string; rate_source?: string }>(await getSettings());
+				if (settings?.target_currency && /^[A-Za-z]{3}$/.test(settings.target_currency)) {
+					targetCurrency = settings.target_currency.toUpperCase();
+					preferFreedomBank = settings.rate_source === 'freedom_bank';
+					localStorage.setItem(TARGET_CACHE_KEY, targetCurrency);
+					localStorage.setItem(RATE_SOURCE_CACHE_KEY, preferFreedomBank ? 'freedom_bank' : 'currency_api');
+				}
+			} catch {
+				/* Keep the last known settings if the backend is unavailable. */
 			}
-		}, 2000);
-		window.setTimeout(() => window.clearInterval(iv), 120000);
-	}
+			if (stopped) return;
+			const changed = previousTarget !== targetCurrency || previousProvider !== preferFreedomBank;
+			if (changed) {
+				rate = null;
+				clearPriceHints();
+			}
+			if (rate !== null) return;
+			if (!sourceCurrency) {
+				const detected = detectCurrentCurrency();
+				if (!detected) return;
+				sourceCurrency = detected.abbr;
+				sourceCurrencySign = detected.sign;
+			}
+			if (sourceCurrency === targetCurrency) return;
+
+			rate = 1 / await getRate(targetCurrency, sourceCurrency, preferFreedomBank);
+			if (!stopped) scheduleInjection();
+		} catch (error) {
+			log('rate fetch failed', error);
+		} finally {
+			updating = false;
+			if (!stopped && !document.hidden) timer = window.setTimeout(() => void refresh(), rate === null && sourceCurrency !== targetCurrency ? 5000 : 2000);
+		}
+	};
+
+	const onVisibility = () => {
+		clearTimeout(timer);
+		void refresh();
+	};
+	document.addEventListener('visibilitychange', onVisibility);
+	window.addEventListener('pagehide', () => {
+		stopped = true;
+		clearTimeout(timer);
+		document.removeEventListener('visibilitychange', onVisibility);
+	}, { once: true });
+	void refresh();
 }
 
 export default async function main(): Promise<void> {
@@ -672,5 +642,5 @@ export default async function main(): Promise<void> {
 			window.addEventListener('DOMContentLoaded', () => resolve(), { once: true }),
 		);
 	}
-	await run();
+	run();
 }
