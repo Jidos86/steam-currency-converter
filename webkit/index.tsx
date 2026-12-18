@@ -17,6 +17,7 @@ import { tokenToNumber } from '../shared/price-number';
 import { STEAM_CURRENCIES, findCurrencyById } from '../shared/steam-currencies';
 
 const getSettings = callable<[], string>('get_settings');
+const getFreedomBankRates = callable<[], string>('get_freedom_bank_rates');
 
 // Distinctive currency signs for the "this text is a price" heuristic.
 // Only multi-char / unique signs, to avoid matching ordinary text.
@@ -616,7 +617,20 @@ function run(): void {
 			}
 			if (sourceCurrency === targetCurrency) return;
 
-			rate = 1 / await getRate(targetCurrency, sourceCurrency, preferFreedomBank);
+			rate = 1 / await getRate(targetCurrency, sourceCurrency, preferFreedomBank, getFreedomBankRates);
+			log(
+				'source:',
+				sourceCurrency,
+				'target:',
+				targetCurrency,
+				'provider:',
+				preferFreedomBank ? 'freedom_bank' : 'currency_api',
+				'rate 1',
+				sourceCurrency,
+				'=',
+				rate,
+				targetCurrency,
+			);
 			if (!stopped) scheduleInjection();
 		} catch (error) {
 			log('rate fetch failed', error);

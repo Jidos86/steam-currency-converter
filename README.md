@@ -24,7 +24,7 @@ Fork of [KuroKim/steam-currency-to-rub](https://github.com/KuroKim/steam-currenc
   ILS, BYN, KZT, KWD, QAR, CRC, UYU, NZD);
 - format-agnostic price parsing: `1,234.56`, `1.234,56`, `1 199`, zero-decimal currencies;
 - covers the store, search (results and the instant-search dropdown), recommendation feeds, cart / checkout (including the new React UI), the community market, the inventory, and the in-game overlay;
-- choose a preferred exchange rate source in the plugin settings: currency-api (three mirrors, default) or [Freedom Bank](https://bankffin.kz/api/exchange-rates/getRates). If the preferred source has no rate for the currency pair or is unavailable, the plugin tries the other source. Rates are cached for 6 hours, with the last cached rate available offline;
+- choose a preferred exchange rate source in the plugin settings: currency-api (three mirrors, default) or [Freedom Bank](https://bankffin.kz/api/exchange-rates/getRates) (mobile in-app conversion rates, fetched via the Lua backend). If the preferred source has no rate for the currency pair or is unavailable, the plugin tries the other source. Currency-api rates are cached for 6 hours and Freedom Bank rates for 15 minutes, with the last cached rate available offline;
 - DOM-only rendering (`createElement` / `textContent`) — no `innerHTML`, no `eval`, no remote code.
 
 Currency and rate source changes take effect without restarting Steam. Visible store and community pages pick them up on their next settings check.
@@ -100,6 +100,6 @@ scripts/                     install / uninstall / dev-link / web-install
 
 - Original plugin — [KuroKim](https://github.com/KuroKim/steam-currency-to-rub).
 - Original userscript — [CJMAXiK](https://gist.github.com/cjmaxik/7ce493d08958eecd56a78c01482e49fa) (MIT).
-- Exchange rates — [@fawazahmed0/exchange-api](https://github.com/fawazahmed0/exchange-api); the [Freedom Bank API](https://bankffin.kz/api/exchange-rates/getRates) fallback uses the midpoint of its non-cash buy and sell rates.
+- Exchange rates — [@fawazahmed0/exchange-api](https://github.com/fawazahmed0/exchange-api); the [Freedom Bank API](https://bankffin.kz/api/exchange-rates/getRates) source uses the mobile in-app rate for buying the Steam currency with your target currency.
 
 Not affiliated with Valve or Millennium / Steambrew. Unofficial plugin. MIT licensed.

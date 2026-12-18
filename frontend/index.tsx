@@ -6,6 +6,7 @@
  */
 import { DialogBodyText, Dropdown, Field, IconsModule, callable, definePlugin, sleep } from '@steambrew/client';
 import { useEffect, useState } from 'react';
+import { FREEDOM_BANK_CURRENCIES } from '../shared/exchange-rates';
 import { renderWallet, walletSettingsChanged } from './wallet-balance';
 
 /** @ffi */
@@ -32,6 +33,7 @@ const TARGET_CURRENCIES: { code: string; country: string }[] = [
 	{ code: 'JPY', country: 'Japan' },
 	{ code: 'KZT', country: 'Kazakhstan' },
 	{ code: 'KWD', country: 'Kuwait' },
+	{ code: 'KGS', country: 'Kyrgyzstan' },
 	{ code: 'MYR', country: 'Malaysia' },
 	{ code: 'MXN', country: 'Mexico' },
 	{ code: 'NZD', country: 'New Zealand' },
@@ -48,6 +50,7 @@ const TARGET_CURRENCIES: { code: string; country: string }[] = [
 	{ code: 'SEK', country: 'Sweden' },
 	{ code: 'CHF', country: 'Switzerland' },
 	{ code: 'TWD', country: 'Taiwan' },
+	{ code: 'TJS', country: 'Tajikistan' },
 	{ code: 'THB', country: 'Thailand' },
 	{ code: 'TRY', country: 'Türkiye' },
 	{ code: 'AED', country: 'United Arab Emirates' },
@@ -55,10 +58,15 @@ const TARGET_CURRENCIES: { code: string; country: string }[] = [
 	{ code: 'USD', country: 'United States' },
 	{ code: 'UAH', country: 'Ukraine' },
 	{ code: 'UYU', country: 'Uruguay' },
+	{ code: 'UZS', country: 'Uzbekistan' },
 	{ code: 'VND', country: 'Vietnam' },
 ].sort((a, b) => a.country.localeCompare(b.country));
 
-const OPTIONS = TARGET_CURRENCIES.map((c) => ({ data: c.code, label: `${c.country} (${c.code})` }));
+const ALL_OPTIONS = TARGET_CURRENCIES.map((c) => ({ data: c.code, label: `${c.country} (${c.code})` }));
+const FREEDOM_OPTIONS = TARGET_CURRENCIES.filter((c) => FREEDOM_BANK_CURRENCIES.has(c.code)).map((c) => ({
+	data: c.code,
+	label: `${c.country} (${c.code})`,
+}));
 const KNOWN_CODES = new Set(TARGET_CURRENCIES.map((c) => c.code));
 
 const getSettings = callable<[], string>('get_settings');
@@ -84,9 +92,17 @@ const SettingsContent = () => {
 					const settings = JSON.parse(await getSettings());
 					const target = settings?.target_currency;
 					const code = typeof target === 'string' ? target.toUpperCase() : '';
+					const nextSource = settings?.rate_source === 'freedom_bank' ? 'freedom_bank' : 'currency_api';
+					let nextSelected = KNOWN_CODES.has(code) ? code : DEFAULT_TARGET;
+					if (nextSource === 'freedom_bank' && !FREEDOM_BANK_CURRENCIES.has(nextSelected)) {
+						nextSelected = DEFAULT_TARGET;
+						void setTargetCurrency({ currency: nextSelected }).catch(() => {
+							/* non-fatal */
+						});
+					}
 					if (!cancelled) {
-						setSelected(KNOWN_CODES.has(code) ? code : DEFAULT_TARGET);
-						setSource(settings?.rate_source === 'freedom_bank' ? 'freedom_bank' : 'currency_api');
+						setSelected(nextSelected);
+						setSource(nextSource);
 					}
 					return;
 				} catch {
@@ -106,7 +122,8 @@ const SettingsContent = () => {
 	const [savingTarget, setSavingTarget] = useState(false);
 	const [targetSaveFailed, setTargetSaveFailed] = useState(false);
 	const handleChange = async (code: string) => {
-		if (savingTarget || code === selected || !KNOWN_CODES.has(code)) return;
+		const allowed = source === 'freedom_bank' ? FREEDOM_BANK_CURRENCIES : KNOWN_CODES;
+		if (savingTarget || code === selected || !allowed.has(code)) return;
 		setSavingTarget(true);
 		setTargetSaveFailed(false);
 		try {
@@ -131,6 +148,12 @@ const SettingsContent = () => {
 		try {
 			const saved = JSON.parse(await setRateSource({ source: value }));
 			if (saved?.rate_source !== value) throw new Error('Rate source was not saved');
+			if (value === 'freedom_bank' && selected && !FREEDOM_BANK_CURRENCIES.has(selected)) {
+				const fallbackSaved = JSON.parse(await setTargetCurrency({ currency: DEFAULT_TARGET }));
+				if (fallbackSaved?.target_currency === DEFAULT_TARGET) {
+					setSelected(DEFAULT_TARGET);
+				}
+			}
 			walletSettingsChanged.dispatchEvent(new Event('change'));
 		} catch (error) {
 			console.error('[Steam Currency Converter] failed to save rate source', error);
@@ -141,29 +164,16 @@ const SettingsContent = () => {
 		}
 	};
 
+	const isFreedomBank = source === 'freedom_bank';
+	const targetOptions = isFreedomBank ? FREEDOM_OPTIONS : ALL_OPTIONS;
+
 	return (
 		<>
 			<Field
-				label="Target currency"
-				description="Currency to show an approximate price in, next to the original Steam price."
+				label="Preferred exchange rate source"
+				description="Uses Currency API as fallback if Freedom Bank is unavailable or does not quote your Steam wallet currency."
 				icon={<IconsModule.Settings />}
 				childrenLayout="below"
-			>
-				{selected !== null && (
-					<Dropdown
-						rgOptions={OPTIONS}
-						selectedOption={selected}
-						disabled={savingTarget}
-						onChange={(option) => void handleChange(String(option.data))}
-					/>
-				)}
-				{targetSaveFailed && <DialogBodyText role="alert">Could not save the target currency.</DialogBodyText>}
-			</Field>
-			<Field
-				label="Preferred exchange rate source"
-				description="Uses the other source when the preferred source is unavailable or has no rate for the currency pair."
-				childrenLayout="below"
-				bottomSeparator="none"
 			>
 				{source !== null && (
 					<Dropdown
@@ -174,6 +184,26 @@ const SettingsContent = () => {
 					/>
 				)}
 				{sourceSaveFailed && <DialogBodyText role="alert">Could not save the exchange rate source.</DialogBodyText>}
+			</Field>
+			<Field
+				label="Target currency"
+				description={
+					isFreedomBank
+						? 'Showing currencies supported by Freedom Bank (mobile in-app rates).'
+						: 'Currency to show an approximate price in, next to the original Steam price.'
+				}
+				childrenLayout="below"
+				bottomSeparator="none"
+			>
+				{selected !== null && (
+					<Dropdown
+						rgOptions={targetOptions}
+						selectedOption={selected}
+						disabled={savingTarget || savingSource}
+						onChange={(option) => void handleChange(String(option.data))}
+					/>
+				)}
+				{targetSaveFailed && <DialogBodyText role="alert">Could not save the target currency.</DialogBodyText>}
 			</Field>
 		</>
 	);

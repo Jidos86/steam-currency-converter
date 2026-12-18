@@ -17,6 +17,7 @@ interface WalletService {
 }
 
 const getSettings = callable<[], string>('get_settings');
+const getFreedomBankRates = callable<[], string>('get_freedom_bank_rates');
 const service = findModuleExport(
 	(value) => typeof value?.GetClientWalletDetails === 'function',
 ) as WalletService | undefined;
@@ -44,7 +45,10 @@ async function convertBalance(client: SteamClientState, balance: string): Promis
 	if (amount === null) return null;
 
 	const format = new Intl.NumberFormat(undefined, { style: 'currency', currency: target, currencyDisplay: 'code' });
-	const converted = amount === 0 ? 0 : amount / await getRate(target, currency, settings?.rate_source === 'freedom_bank');
+	const converted =
+		amount === 0
+			? 0
+			: amount / await getRate(target, currency, settings?.rate_source === 'freedom_bank', getFreedomBankRates);
 	return Number.isFinite(converted) ? format.format(converted) : null;
 }
 
