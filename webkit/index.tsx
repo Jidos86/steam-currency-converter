@@ -15,8 +15,18 @@ import { callable } from '@steambrew/webkit';
 import { getRate, safeParseJSON } from '../shared/exchange-rates';
 import { tokenToNumber } from '../shared/price-number';
 import { STEAM_CURRENCIES, findCurrencyById } from '../shared/steam-currencies';
+import {
+	MARKET_STYLES,
+	createMarketController,
+	detectCurrencyFromPageDom,
+	extractMarketPrice,
+	isCommunityMarketPage,
+	type MarketContext,
+	type MarketController,
+} from './market';
 
 const getSettings = callable<[], string>('get_settings');
+const setWalletCurrency = callable<[{ currency: string }], string>('set_wallet_currency');
 
 // Distinctive currency signs for the "this text is a price" heuristic.
 // Only multi-char / unique signs, to avoid matching ordinary text.
@@ -58,6 +68,7 @@ const SELECTORS = [
 	'#header_wallet_balance',
 	'div[class*=StoreSalePriceBox]',
 	'.game_purchase_price',
+	'.game_area_purchase_game_dropdown_menu_item_text',
 	'.discount_final_price',
 	'.discount_final_price > div:not([class])',
 	'.search_price',
@@ -89,6 +100,10 @@ const SELECTORS = [
 	'#total_after_discounts',
 	'#gift_or_wallet_new_total',
 	'#accountBalanceAmount',
+	'#review_subtotal_value',
+	'#review_total_value',
+	'#payment_method_review_provider_total',
+	'#payment_method_review_steam_account_total',
 	'.checkout_content .price',
 	'#cart_item_list .price',
 	'div[class*=EstimatedTotal]',
@@ -102,11 +117,25 @@ const EXTRA_SCAN_PATHS = ['/cart', '/checkout'];
 
 let sourceCurrency: string | null = null;
 let sourceCurrencySign: string | null = null;
+let backendWalletCurrency: string | null = null;
 let targetCurrency = 'RUB';
 let preferFreedomBank = false;
 let rate: number | null = null; // 1 source unit = `rate` target units
 let observerStarted = false;
 let injectScheduled = false;
+let marketController: MarketController | null = null;
+let triggerRefresh: (() => void) | null = null;
+
+function currentMarketContext(): MarketContext | null {
+	if (!sourceCurrency || rate == null || sourceCurrency === targetCurrency) return null;
+	return {
+		sourceCurrency,
+		sourceCurrencySign,
+		targetCurrency,
+		rate,
+		formatTarget,
+	};
+}
 
 function log(...args: unknown[]): void {
 	console.log('[Steam Currency Converter]', ...args);
@@ -139,7 +168,34 @@ function addStyles(): void {
 		.tab_item_discount { width: 190px !important; }
 		.home_marketing_message.small .discount_block { height: auto !important; }
 		.curator #RecommendationsRows .store_capsule.price_inline .discount_block { min-width: 220px !important; }
-		.market_listing_their_price { min-width: 130px !important; }
+		.apphub_StorePrice:has(.scc-hint) {
+			display: inline-flex !important;
+			align-items: center;
+			width: auto !important;
+			min-width: 100px;
+			height: 28px !important;
+			padding-right: 8px;
+			white-space: nowrap !important;
+		}
+		.apphub_StorePrice:has(.scc-hint) .discount_pct,
+		.apphub_StorePrice:has(.scc-hint) .discount_prices {
+			position: static !important;
+			width: auto !important;
+			height: auto !important;
+		}
+		.apphub_StorePrice:has(.scc-hint) .discount_pct {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			height: 100% !important;
+			padding: 0 6px;
+			margin-right: 8px;
+		}
+		.apphub_StorePrice:has(.scc-hint) .discount_original_price,
+		.apphub_StorePrice:has(.scc-hint) .discount_final_price {
+			white-space: nowrap !important;
+		}
+		${MARKET_STYLES}
 	`;
 	document.head.appendChild(style);
 }
@@ -198,28 +254,79 @@ function detectCurrencyFromCache(): { abbr: string; sign: string | null } | null
 	return null;
 }
 
-// Source currency is only ever taken from unambiguous sources: the wallet id,
-// the schema.org priceCurrency meta, or a value one of those produced earlier
-// (cached). A symbol-based guess is deliberately not used — ¥ is JPY *and* CNY,
-// kr is NOK *and* SEK — a silently wrong rate is worse than not converting.
-function detectCurrentCurrency(wallet = detectCurrencyFromWallet()): { abbr: string; sign: string | null } | null {
-	// The storefront homepage can expose regional metadata before the wallet loads.
-	if (!wallet && location.pathname === '/') return detectCurrencyFromCache();
-	const authoritative = wallet || detectCurrencyFromMeta();
-	if (authoritative) {
+function detectCurrencyFromBackend(): { abbr: string; sign: string | null } | null {
+	if (!backendWalletCurrency) return null;
+	const match = STEAM_CURRENCIES.find((c) => c.abbr === backendWalletCurrency);
+	return match ? { abbr: match.abbr, sign: match.symbol } : null;
+}
+
+function syncDetectedCurrency(abbr: string): void {
+	if (backendWalletCurrency !== abbr) {
+		backendWalletCurrency = abbr;
+		void setWalletCurrency({ currency: abbr }).catch(() => {
+			/* non-fatal */
+		});
+	}
+	try {
+		const keyed = accountCacheKey();
+		if (keyed) localStorage.setItem(keyed, abbr);
+		localStorage.setItem(SOURCE_CACHE_KEY, abbr);
+	} catch {
+		/* ignore */
+	}
+}
+
+// Source currency is taken from authoritative sources in priority order:
+// live page wallet id, unambiguous live on-page prices (storefront / Beta Market /
+// Checkout), priceCurrency meta, the Steam client wallet currency synced through
+// the Lua backend, or per-account localStorage cache.
+function detectCurrentCurrency(
+	wallet = detectCurrencyFromWallet(),
+	domCurrency = !wallet ? detectCurrencyFromPageDom() : null,
+): { abbr: string; sign: string | null } | null {
+	// The storefront homepage can expose regional metadata before the wallet loads,
+	// so skip priceCurrency meta on '/' but still trust live wallet / live DOM prices.
+	const live = wallet || domCurrency || (location.pathname === '/' ? null : detectCurrencyFromMeta());
+	if (live) {
+		syncDetectedCurrency(live.abbr);
+		return live;
+	}
+	const fallback = detectCurrencyFromBackend() || detectCurrencyFromCache();
+	if (fallback) {
 		try {
 			const keyed = accountCacheKey();
-			if (keyed) localStorage.setItem(keyed, authoritative.abbr);
-			localStorage.setItem(SOURCE_CACHE_KEY, authoritative.abbr);
+			if (keyed) localStorage.setItem(keyed, fallback.abbr);
+			localStorage.setItem(SOURCE_CACHE_KEY, fallback.abbr);
 		} catch {
 			/* ignore */
 		}
-		return authoritative;
 	}
-	return detectCurrencyFromCache();
+	return fallback;
 }
 
-function formatTarget(value: number): string {
+function formatTarget(value: number, precise = false): string {
+	if (precise && value > 0 && value < 100) {
+		try {
+			const officialDigits =
+				new Intl.NumberFormat(undefined, {
+					style: 'currency',
+					currency: targetCurrency,
+				}).resolvedOptions().maximumFractionDigits ?? 2;
+			if (officialDigits > 0) {
+				const scale = 10 ** officialDigits;
+				const rounded = Math.ceil(value * scale) / scale;
+				return new Intl.NumberFormat(undefined, {
+					style: 'currency',
+					currency: targetCurrency,
+					minimumFractionDigits: rounded < 10 ? officialDigits : 0,
+					maximumFractionDigits: officialDigits,
+				}).format(rounded);
+			}
+		} catch {
+			/* fall through to default formatter */
+		}
+	}
+
 	const rounded = Math.ceil(value);
 	try {
 		return new Intl.NumberFormat(undefined, {
@@ -232,9 +339,34 @@ function formatTarget(value: number): string {
 	}
 }
 
+const SHARED_SIGNS: Record<string, string[]> = {
+	'¥': ['CNY', 'JPY'],
+	'kr': ['NOK', 'SEK'],
+};
+
+function textHasConflictingCurrencySign(text: string): boolean {
+	if (!sourceCurrency || !text) return false;
+	for (const [sign, abbr] of Object.entries(SIGN_TO_CURRENCY)) {
+		const isWordSign = /^[A-Za-z]+$/.test(sign);
+		const matched = isWordSign
+			? new RegExp(`(?:^|[^A-Za-z])${sign}(?:$|[^A-Za-z])`).test(text)
+			: text.includes(sign);
+		if (!matched) continue;
+		// Multi-char dollar variants (CDN$, HK$, etc.) appear before '$' in SIGN_TO_CURRENCY.
+		if (sign === '$' && Object.keys(SIGN_TO_CURRENCY).some((s) => s.length > 1 && s.endsWith('$') && text.includes(s))) {
+			continue;
+		}
+		if (abbr === sourceCurrency) return false;
+		if (SHARED_SIGNS[sign]?.includes(sourceCurrency)) return false;
+		return true;
+	}
+	return false;
+}
+
 function textContainsSupportedCurrency(text: string): boolean {
 	if (!text) return false;
-	if (sourceCurrencySign && text.includes(sourceCurrencySign)) return true;
+	if (sourceCurrencySign && text.includes(sourceCurrencySign)) return !textHasConflictingCurrencySign(text);
+	if (textHasConflictingCurrencySign(text)) return false;
 	return Object.keys(SIGN_TO_CURRENCY).some((sign) => text.includes(sign));
 }
 
@@ -313,6 +445,10 @@ function parseNumeric(raw: string): number | null {
 }
 
 function parsePrice(element: HTMLElement): number | null {
+	if (element.classList.contains('game_area_purchase_game_dropdown_menu_item_text') && sourceCurrency) {
+		return extractMarketPrice(element.textContent || '', sourceCurrency, { allowExtraDigits: true });
+	}
+
 	const priceFinal = element.dataset ? element.dataset.priceFinal : undefined;
 	if (priceFinal) {
 		const value = Number(priceFinal) / 100;
@@ -485,6 +621,22 @@ function scanBarePrices(root: Document | HTMLElement): void {
 function runInjection(root: Document | HTMLElement = document): void {
 	if (!sourceCurrency || rate == null) return;
 
+	const ctx = currentMarketContext();
+	if (isCommunityMarketPage()) {
+		const headerWallet = document.getElementById('header_wallet_balance');
+		if (headerWallet) {
+			try {
+				injectPrice(headerWallet);
+			} catch (error) {
+				log('header wallet inject error', error, headerWallet);
+			}
+		}
+		if (ctx) {
+			marketController?.scan(root, ctx);
+		}
+		return;
+	}
+
 	const prices = Array.from(root.querySelectorAll<HTMLElement>(SELECTORS));
 	// When selectors match both a price element and one of its ancestors,
 	// keep only the innermost so the hint is appended once.
@@ -506,6 +658,9 @@ function runInjection(root: Document | HTMLElement = document): void {
 	scanInventoryPrices(root);
 	scanSearchSuggest(root);
 	scanBarePrices(root);
+	if (ctx) {
+		marketController?.scan(root, ctx);
+	}
 }
 
 let followupTimer = 0;
@@ -527,11 +682,40 @@ function scheduleInjection(): void {
 	}, 500);
 }
 
+function isOwnHintNode(node: Node): boolean {
+	const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+	return Boolean(el?.closest('.scc-hint'));
+}
+
+function isOwnMutation(mutation: MutationRecord): boolean {
+	if (mutation.type === 'childList') {
+		const changed = [...Array.from(mutation.addedNodes), ...Array.from(mutation.removedNodes)];
+		// If Steam/React removed our hint from a previously converted element, re-scan so it comes back.
+		if (
+			mutation.addedNodes.length === 0 &&
+			mutation.removedNodes.length > 0 &&
+			Array.from(mutation.removedNodes).every(isOwnHintNode) &&
+			mutation.target instanceof Element &&
+			mutation.target.hasAttribute('data-scc-source')
+		) {
+			return false;
+		}
+		return changed.length > 0 && changed.every(isOwnHintNode);
+	}
+	return isOwnHintNode(mutation.target);
+}
+
 function startObserver(): void {
 	if (observerStarted || !document.body) return;
 	observerStarted = true;
 
-	const observer = new MutationObserver(() => scheduleInjection());
+	const observer = new MutationObserver((mutations) => {
+		if (mutations.every(isOwnMutation)) return;
+		if (!sourceCurrency && triggerRefresh) {
+			triggerRefresh();
+		}
+		scheduleInjection();
+	});
 	observer.observe(document.body, { childList: true, subtree: true, characterData: true });
 
 	// Tear everything down before the context is discarded, so nothing lingers
@@ -544,6 +728,8 @@ function startObserver(): void {
 				clearTimeout(followupTimer);
 				followupTimer = 0;
 			}
+			marketController?.dispose();
+			marketController = null;
 			observerStarted = false;
 		},
 		{ once: true },
@@ -567,16 +753,24 @@ function readCachedSettings(): void {
 }
 
 function clearPriceHints(): void {
+	marketController?.clear();
 	document.querySelectorAll('.scc-hint').forEach((hint) => hint.remove());
 	document.querySelectorAll('[data-scc-done]').forEach((element) => element.removeAttribute('data-scc-done'));
 }
 
 function run(): void {
 	const host = location.hostname.toLowerCase();
-	if (host !== 'store.steampowered.com' && host !== 'steamcommunity.com') return;
+	if (
+		host !== 'store.steampowered.com' &&
+		host !== 'steamcommunity.com' &&
+		host !== 'checkout.steampowered.com'
+	) {
+		return;
+	}
 
 	addStyles();
 	readCachedSettings();
+	marketController = createMarketController(currentMarketContext);
 	startObserver();
 
 	let updating = false;
@@ -589,10 +783,17 @@ function run(): void {
 			const previousTarget = targetCurrency;
 			const previousProvider = preferFreedomBank;
 			try {
-				const settings = safeParseJSON<{ target_currency?: string; rate_source?: string }>(await getSettings());
+				const settings = safeParseJSON<{
+					target_currency?: string;
+					rate_source?: string;
+					wallet_currency?: string;
+				}>(await getSettings());
 				if (settings?.target_currency && /^[A-Za-z]{3}$/.test(settings.target_currency)) {
 					targetCurrency = settings.target_currency.toUpperCase();
 					preferFreedomBank = settings.rate_source === 'freedom_bank';
+					if (settings.wallet_currency && /^[A-Za-z]{3}$/.test(settings.wallet_currency)) {
+						backendWalletCurrency = settings.wallet_currency.toUpperCase();
+					}
 					localStorage.setItem(TARGET_CACHE_KEY, targetCurrency);
 					localStorage.setItem(RATE_SOURCE_CACHE_KEY, preferFreedomBank ? 'freedom_bank' : 'currency_api');
 				}
@@ -601,7 +802,9 @@ function run(): void {
 			}
 			if (stopped) return;
 			const wallet = detectCurrencyFromWallet();
-			const currencyChanged = wallet !== null && wallet.abbr !== sourceCurrency;
+			const domCurrency = !wallet ? detectCurrencyFromPageDom() : null;
+			const liveCurrency = wallet?.abbr ?? domCurrency?.abbr ?? backendWalletCurrency ?? null;
+			const currencyChanged = liveCurrency !== null && liveCurrency !== sourceCurrency;
 			const changed = previousTarget !== targetCurrency || previousProvider !== preferFreedomBank || currencyChanged;
 			if (changed) {
 				rate = null;
@@ -609,7 +812,7 @@ function run(): void {
 			}
 			if (rate !== null) return;
 			if (!sourceCurrency || currencyChanged) {
-				const detected = detectCurrentCurrency(wallet);
+				const detected = detectCurrentCurrency(wallet, domCurrency);
 				if (!detected) return;
 				sourceCurrency = detected.abbr;
 				sourceCurrencySign = detected.sign;
@@ -617,13 +820,35 @@ function run(): void {
 			if (sourceCurrency === targetCurrency) return;
 
 			rate = 1 / await getRate(targetCurrency, sourceCurrency, preferFreedomBank);
+			log(
+				'source:',
+				sourceCurrency,
+				'target:',
+				targetCurrency,
+				'provider:',
+				preferFreedomBank ? 'freedom_bank' : 'currency_api',
+				'rate 1',
+				sourceCurrency,
+				'=',
+				rate,
+				targetCurrency,
+			);
 			if (!stopped) scheduleInjection();
 		} catch (error) {
 			log('rate fetch failed', error);
 		} finally {
 			updating = false;
-			if (!stopped && !document.hidden) timer = window.setTimeout(() => void refresh(), rate === null && sourceCurrency !== targetCurrency ? 5000 : 2000);
+			if (!stopped && !document.hidden) {
+				const retryMs = !sourceCurrency ? 1000 : rate === null && sourceCurrency !== targetCurrency ? 5000 : 2000;
+				timer = window.setTimeout(() => void refresh(), retryMs);
+			}
 		}
+	};
+
+	triggerRefresh = () => {
+		if (stopped || updating) return;
+		clearTimeout(timer);
+		timer = window.setTimeout(() => void refresh(), 150);
 	};
 
 	const onVisibility = () => {
@@ -633,6 +858,7 @@ function run(): void {
 	document.addEventListener('visibilitychange', onVisibility);
 	window.addEventListener('pagehide', () => {
 		stopped = true;
+		triggerRefresh = null;
 		clearTimeout(timer);
 		document.removeEventListener('visibilitychange', onVisibility);
 	}, { once: true });

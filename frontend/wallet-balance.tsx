@@ -17,6 +17,7 @@ interface WalletService {
 }
 
 const getSettings = callable<[], string>('get_settings');
+const setWalletCurrency = callable<[{ currency: string }], string>('set_wallet_currency');
 const service = findModuleExport(
 	(value) => typeof value?.GetClientWalletDetails === 'function',
 ) as WalletService | undefined;
@@ -33,7 +34,12 @@ async function convertBalance(client: SteamClientState, balance: string): Promis
 	]);
 	if (!wallet.BSuccess()) return null;
 	const currency = findCurrencyById(wallet.Body().currency_code())?.abbr;
-	const settings = safeParseJSON<{ target_currency?: string; rate_source?: string }>(settingsJson);
+	const settings = safeParseJSON<{ target_currency?: string; rate_source?: string; wallet_currency?: string }>(settingsJson);
+	if (currency && settings?.wallet_currency?.toUpperCase() !== currency) {
+		void setWalletCurrency({ currency }).catch(() => {
+			/* non-fatal */
+		});
+	}
 	const target = settings?.target_currency ?? 'RUB';
 	if (!currency || currency === target) return null;
 

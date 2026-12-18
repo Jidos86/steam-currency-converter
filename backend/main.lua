@@ -12,13 +12,38 @@ local function current_target()
     return string.upper(target)
 end
 
+local function current_wallet_currency()
+    local cur = millennium.config.get("wallet_currency")
+    if type(cur) == "string" and cur:match("^%a%a%a$") then
+        return string.upper(cur)
+    end
+    return nil
+end
+
 --- Read by the webkit module and the settings panel.
 function get_settings()
     local source = millennium.config.get("rate_source")
     return json.encode({
         target_currency = current_target(),
         rate_source = source == "freedom_bank" and "freedom_bank" or "currency_api",
+        wallet_currency = current_wallet_currency(),
     })
+end
+
+--- Stores the Steam client's detected wallet currency so cross-origin webkit
+--- pages (such as Beta Community Market and Checkout) don't depend on g_rgWalletInfo.
+function set_wallet_currency(currency)
+    if type(currency) == "table" then
+        currency = currency.currency
+    end
+    if type(currency) == "string" and currency:match("^%a%a%a$") then
+        local upper = string.upper(currency)
+        if current_wallet_currency() ~= upper then
+            millennium.config.set("wallet_currency", upper)
+            logger:info("Steam Currency Converter: wallet currency set to " .. upper)
+        end
+    end
+    return get_settings()
 end
 
 function set_rate_source(source)
