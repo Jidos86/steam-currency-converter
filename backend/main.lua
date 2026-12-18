@@ -55,7 +55,43 @@ local function on_unload()
     logger:info("Steam Currency Converter: backend unloaded")
 end
 
+local children = [[[^{}]+\{className:[^{}]+,children:]]
+local balance = [[\w+\.strAccountBalance]]
+
+local function wallet_patch(pattern)
+    local render = [[((window.PLUGIN_LIST&&#{{self}}?.walletHooks?.render)||((value)=>value))]]
+    return {
+        -- Desktop Steam can render the wallet from sp.js or a split chunk.
+        file = [[(?:sp|chunk~[0-9a-f]+)\.js]],
+        find = pattern,
+        transforms = {{
+            match = pattern,
+            replace = [[\1]] .. render .. [[(\2)\3]] .. render .. [[(\4)]],
+        }},
+    }
+end
+
 return {
     on_load = on_load,
     on_unload = on_unload,
+    patches = {
+        {
+            -- The split Steam build keeps this service inside the module.
+            file = [[chunk~[0-9a-f]+\.js]],
+            find = [[["`']UserAccount\.GetClientWalletDetails#1["`'][^{}]*\{ePrivilege:1\}\)\}\w+\.GetClientWalletDetails=\w+]],
+            transforms = {{
+                match = [[(\w+\.GetClientWalletDetails=)(\w+)]],
+                replace = [[\1(window.sccGetClientWalletDetails=\2)]],
+            }},
+        },
+        -- The title bar and account menu share the same wallet component.
+        wallet_patch(
+            [[(children:)([^{}]*["`']#WalletPendingBalance["`'][^{}]*)(\}\):]] .. children .. [[)(\w+)]]
+        ),
+        -- Keep the account settings labels and wrap just their balance.
+        wallet_patch(
+            [[(["`']#UserManagement_WalletBalanceWithPending["`'],]] .. children .. [[)(]] .. balance
+                .. [[)(\}\),[^;]+?["`']#UserManagement_WalletBalance["`'],]] .. children .. [[)(]] .. balance .. [[)]]
+        ),
+    },
 }

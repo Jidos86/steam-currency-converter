@@ -173,9 +173,8 @@ function detectCurrencyFromWallet(): { abbr: string; sign: string } | null {
 const SOURCE_CACHE_KEY = 'scc_source_currency';
 
 /** Per-account cache key when g_steamID is exposed (it usually is, even where
- *  g_rgWalletInfo isn't). Falls back to the shared key otherwise — that value
- *  can be stale for one page load right after an account switch, then heals
- *  the moment an authoritative source appears. */
+ *  g_rgWalletInfo isn't). Never borrow another account's cached currency
+ *  when this page exposes an account ID. */
 function accountCacheKey(): string | null {
 	try {
 		const id = (window as unknown as { g_steamID?: unknown }).g_steamID;
@@ -190,7 +189,7 @@ function accountCacheKey(): string | null {
  *  expose neither the wallet id nor the priceCurrency meta (e.g. /search). */
 function detectCurrencyFromCache(): { abbr: string; sign: string | null } | null {
 	try {
-		const abbr = (localStorage.getItem(accountCacheKey() ?? SOURCE_CACHE_KEY) || localStorage.getItem(SOURCE_CACHE_KEY) || '').toUpperCase();
+		const abbr = (localStorage.getItem(accountCacheKey() ?? SOURCE_CACHE_KEY) ?? '').toUpperCase();
 		const match = STEAM_CURRENCIES.find((c) => c.abbr === abbr);
 		if (match) return { abbr: match.abbr, sign: match.symbol };
 	} catch {
@@ -203,8 +202,10 @@ function detectCurrencyFromCache(): { abbr: string; sign: string | null } | null
 // the schema.org priceCurrency meta, or a value one of those produced earlier
 // (cached). A symbol-based guess is deliberately not used — ¥ is JPY *and* CNY,
 // kr is NOK *and* SEK — a silently wrong rate is worse than not converting.
-function detectCurrentCurrency(): { abbr: string; sign: string | null } | null {
-	const authoritative = detectCurrencyFromWallet() || detectCurrencyFromMeta();
+function detectCurrentCurrency(wallet = detectCurrencyFromWallet()): { abbr: string; sign: string | null } | null {
+	// The storefront homepage can expose regional metadata before the wallet loads.
+	if (!wallet && location.pathname === '/') return detectCurrencyFromCache();
+	const authoritative = wallet || detectCurrencyFromMeta();
 	if (authoritative) {
 		try {
 			const keyed = accountCacheKey();
@@ -599,14 +600,16 @@ function run(): void {
 				/* Keep the last known settings if the backend is unavailable. */
 			}
 			if (stopped) return;
-			const changed = previousTarget !== targetCurrency || previousProvider !== preferFreedomBank;
+			const wallet = detectCurrencyFromWallet();
+			const currencyChanged = wallet !== null && wallet.abbr !== sourceCurrency;
+			const changed = previousTarget !== targetCurrency || previousProvider !== preferFreedomBank || currencyChanged;
 			if (changed) {
 				rate = null;
 				clearPriceHints();
 			}
 			if (rate !== null) return;
-			if (!sourceCurrency) {
-				const detected = detectCurrentCurrency();
+			if (!sourceCurrency || currencyChanged) {
+				const detected = detectCurrentCurrency(wallet);
 				if (!detected) return;
 				sourceCurrency = detected.abbr;
 				sourceCurrencySign = detected.sign;

@@ -1,4 +1,5 @@
-import { callable, findModule, findModuleExport } from '@steambrew/client';
+import { callable, findModuleExport } from '@steambrew/client';
+import { useEffect, useState, type ReactNode } from 'react';
 import { getRate, safeParseJSON } from '../shared/exchange-rates';
 import { tokenToNumber } from '../shared/price-number';
 import { findCurrencyById } from '../shared/steam-currencies';
@@ -19,19 +20,16 @@ const getSettings = callable<[], string>('get_settings');
 const service = findModuleExport(
 	(value) => typeof value?.GetClientWalletDetails === 'function',
 ) as WalletService | undefined;
-const menu = findModule((m) => typeof m?.WalletBalance === 'string' && typeof m?.AccountMenuPopup === 'string');
-const settingsPanel = findModule((m) => typeof m?.FatButtonRow === 'string' && typeof m?.Highlight === 'string');
-const selector = [
-	menu && `.${CSS.escape(menu.WalletBalance)}`,
-	settingsPanel && `.${CSS.escape(settingsPanel.FatButtonRow)} .${CSS.escape(settingsPanel.Highlight)}`,
-].filter(Boolean).join(', ');
 
 async function convertBalance(client: SteamClientState, balance: string): Promise<string | null> {
-	if (!service) return null;
+	const getWallet = (window as Window & { sccGetClientWalletDetails?: WalletService['GetClientWalletDetails'] })
+		.sccGetClientWalletDetails ?? service?.GetClientWalletDetails.bind(service);
+	if (!getWallet) return null;
 
+	const transport = client.cm.GetServiceTransport();
 	const [settingsJson, wallet] = await Promise.all([
 		getSettings(),
-		service.GetClientWalletDetails(client.cm.GetServiceTransport(), {}),
+		getWallet(transport, {}),
 	]);
 	if (!wallet.BSuccess()) return null;
 	const currency = findCurrencyById(wallet.Body().currency_code())?.abbr;
@@ -50,115 +48,51 @@ async function convertBalance(client: SteamClientState, balance: string): Promis
 	return Number.isFinite(converted) ? format.format(converted) : null;
 }
 
-interface Popup { window?: Window }
-
-interface PopupManager {
-	GetPopups(): Iterable<Popup>;
-	AddPopupCreatedCallback(callback: (popup: Popup) => void): void;
-	AddPopupDestroyedCallback(callback: (popup: Popup) => void): void;
-}
-
-const hintClass = 'scc-wallet-hint';
 export const walletSettingsChanged = new EventTarget();
+let cached: { key: string; expires: number; result: Promise<string | null> } | undefined;
 
-export function startWalletDisplay() {
-	if (!selector) return;
-	let resolution: { key: string; value: Promise<string | null>; expires: number } | undefined;
+walletSettingsChanged.addEventListener('change', () => { cached = undefined; });
 
-	const refresh = async (doc: Document) => {
-		const client = window.App as (typeof window.App & SteamClientState) | undefined;
-		const user = client?.GetCurrentUser?.();
-		if (!client?.cm || !user?.strSteamID || !user.strAccountBalance) return;
-		const balance = user.strAccountBalance.trim();
-		if (!balance) return;
-
-		const targets = Array.from(doc.querySelectorAll(selector)).filter((node) => {
-			const hint = node.querySelector(`.${hintClass}`);
-			if (node.textContent?.includes(balance)) return true;
-			hint?.remove();
-			return false;
-		});
-		if (!targets.length) return;
-
-		const key = JSON.stringify([user.strSteamID, balance]);
-		if (resolution?.key !== key || resolution.expires <= Date.now()) {
-			resolution = {
-				key,
+function ConvertedBalance({ client, balance, cacheKey }: {
+	client: SteamClientState;
+	balance: string;
+	cacheKey: string;
+}) {
+	const [text, setText] = useState<string | null>(null);
+	useEffect(() => {
+		if (cached?.key !== cacheKey || cached.expires <= Date.now()) {
+			cached = {
+				key: cacheKey,
 				expires: Date.now() + 60_000,
-				value: convertBalance(client, balance).catch((error: unknown) => {
+				result: convertBalance(client, balance).catch((error: unknown) => {
 					console.debug('[Steam Currency Converter] wallet conversion failed', error);
 					return null;
 				}),
 			};
 		}
-		const request = resolution;
-		const text = await request.value;
-		const current = client.GetCurrentUser();
-		if (request !== resolution || current.strSteamID !== user.strSteamID || current.strAccountBalance?.trim() !== balance) return;
-		for (const node of targets) {
-			const previous = node.querySelector(`.${hintClass}`);
-			if (!node.isConnected || !node.textContent?.includes(balance)) continue;
-			if (previous?.textContent === ` (≈ ${text})`) continue;
-			previous?.remove();
-			if (!text) continue;
-			const hint = node.ownerDocument.createElement('span');
-			hint.className = hintClass;
-			hint.style.whiteSpace = 'nowrap';
-			hint.textContent = ` (≈ ${text})`;
-			node.append(hint);
-		}
-	};
+		let active = true;
+		void cached.result.then((value) => { if (active) setText(value); });
+		return () => { active = false; };
+	}, [client, balance, cacheKey]);
+	return text ? ` (≈ ${text})` : null;
+}
 
-	const observers = new Map<Popup, { observer: MutationObserver; schedule: () => void }>();
-	walletSettingsChanged.addEventListener('change', () => {
-		resolution = undefined;
-		for (const { schedule } of observers.values()) schedule();
-	});
-	const watch = (popup: Popup) => {
-		const target = popup.window;
-		if (!target || target.closed || observers.has(popup)) return;
-		const doc = target.document;
-		let queued = false;
-		const schedule = () => {
-			if (queued) return;
-			queued = true;
-			window.setTimeout(() => {
-				queued = false;
-				if (target.closed || !observers.has(popup)) return;
-				void refresh(doc).catch((error: unknown) => {
-					console.debug('[Steam Currency Converter] wallet display update failed', error);
-				});
-			}, 50);
-		};
-		const observer = new MutationObserver((changes) => {
-			const match = selector;
-			for (const change of changes) {
-				const element = change.target.nodeType === 1 ? change.target as Element : change.target.parentElement;
-				if (element?.closest(match)) return schedule();
-				for (const node of change.addedNodes) {
-					if (node.nodeType !== 1) continue;
-					const added = node as Element;
-					if (added.matches(match) || added.querySelector(match)) return schedule();
-				}
-			}
-		});
-		observers.set(popup, { observer, schedule });
-		observer.observe(doc, { subtree: true, childList: true, characterData: true });
-		schedule();
-	};
+function WalletBalance({ original }: { original: ReactNode }) {
+	const [revision, setRevision] = useState(0);
+	useEffect(() => {
+		const refresh = () => setRevision((value) => value + 1);
+		walletSettingsChanged.addEventListener('change', refresh);
+		return () => walletSettingsChanged.removeEventListener('change', refresh);
+	}, []);
 
-	const connect = (attempt = 0) => {
-		const manager = (window as Window & { g_PopupManager?: PopupManager }).g_PopupManager;
-		if (!manager) {
-			if (attempt < 20) window.setTimeout(() => connect(attempt + 1), 250);
-			return;
-		}
-		manager.AddPopupCreatedCallback(watch);
-		manager.AddPopupDestroyedCallback((popup) => {
-			observers.get(popup)?.observer.disconnect();
-			observers.delete(popup);
-		});
-		for (const popup of manager.GetPopups()) watch(popup);
-	};
-	connect();
+	const client = window.App as (typeof window.App & SteamClientState) | undefined;
+	const user = client?.GetCurrentUser?.();
+	const balance = user?.strAccountBalance?.trim();
+	if (!client?.cm || !user?.strSteamID || !balance) return original;
+	const cacheKey = JSON.stringify([user.strSteamID, balance]);
+	return <>{original}<ConvertedBalance key={`${cacheKey}:${revision}`} client={client} balance={balance} cacheKey={cacheKey} /></>;
+}
+
+export function renderWallet(original: ReactNode) {
+	return <WalletBalance original={original} />;
 }
